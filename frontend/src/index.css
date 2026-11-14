@@ -1,0 +1,43 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  @apply bg-stone-50 text-de-ink antialiased;
+}
+
+@layer components {
+  /* The black-red-gold stripe used under the header and on cards */
+  .flag-stripe {
+    background: linear-gradient(
+      to bottom,
+      theme('colors.de.black') 0 33.33%,
+      theme('colors.de.red') 33.33% 66.66%,
+      theme('colors.de.gold') 66.66% 100%
+    );
+  }
+  .flag-stripe-x {
+    background: linear-gradient(
+      to right,
+      theme('colors.de.black') 0 33.33%,
+      theme('colors.de.red') 33.33% 66.66%,
+      theme('colors.de.gold') 66.66% 100%
+    );
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-de-red px-4 py-2 font-medium text-white transition hover:bg-de-red-dark focus:outline-none focus-visible:ring-2 focus-visible:ring-de-gold focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-stone-300 bg-white px-4 py-2 font-medium text-de-ink transition hover:border-de-black hover:bg-stone-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-de-gold;
+  }
+  .input {
+    @apply w-full rounded-md border border-stone-300 bg-white px-3 py-2 focus:border-de-black focus:outline-none focus:ring-2 focus:ring-de-gold;
+  }
+  .card {
+    @apply rounded-lg border border-stone-200 bg-white shadow-sm;
+  }
+  .level-badge {
+    @apply rounded-full bg-de-gold px-2.5 py-0.5 text-xs font-bold text-de-black;
+  }
+}

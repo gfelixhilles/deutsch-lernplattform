@@ -1,0 +1,28 @@
+# Python
+backend/.venv/
+__pycache__/
+*.pyc
+
+# Local database (recreate with: python init_db.py)
+backend/*.db
+backend/*.db.bak*
+
+# Node
+frontend/node_modules/
+frontend/dist/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Secrets (API keys)
+backend/.env
+
+# Claude Code local settings
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Qualquer outro .env
+.env
+.env.*
