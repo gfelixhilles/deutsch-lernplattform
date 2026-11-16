@@ -239,3 +239,105 @@ def correct_german_text(user_text: str) -> FreeTextCorrection:
         "German version), 'score' (0 to 10), and 'feedback_pt_br' (clear explanations in Brazilian Portuguese)."
     )
     return _generate_json(prompt, FreeTextCorrection)
+
+
+# ---------------------------------------------------------------------------
+# Curriculum: automatic generation of the next lesson
+# ---------------------------------------------------------------------------
+
+
+class VocabularyItem(BaseModel):
+    word: str = Field(description="German word or phrase; nouns with article, e.g. 'die Kaserne'")
+    translation: str = Field(description="Brazilian Portuguese translation")
+    example: str = Field(description="Short German example sentence using the word")
+
+
+class GeneratedExercise(BaseModel):
+    exercise_type: Literal["lueckentext", "wahr_falsch", "schuettelsatz"]
+    question_text: str
+    correct_answer: str
+
+
+class GeneratedLessonSchema(BaseModel):
+    title: str
+    reading_text: str = Field(description="4-5 paragraphs of German text, paragraphs separated by a blank line")
+    vocabulary: list[VocabularyItem]
+    grammar_explanation_pt_br: str
+    exercises: list[GeneratedExercise] = Field(description="Exactly 6 exercises, mixing all three types")
+
+
+# Gemini's type names -> the exercise_type values stored in the database / understood by the frontend.
+EXERCISE_TYPE_MAP = {"lueckentext": "gap-fill", "wahr_falsch": "true-false", "schuettelsatz": "scrambled"}
+
+LESSON_SYSTEM = """You are an experienced German teacher writing lessons for a Brazilian adult learner \
+who loves German history, the Bundeswehr, military history and STEM. \
+The app grades answers by exact comparison (ignoring only upper/lower case, extra spaces and, \
+for Schüttelsätze, the final punctuation mark), so every exercise must have exactly ONE correct answer.
+
+Exercise formats:
+- "lueckentext": one German sentence with exactly one gap written as ___ (three underscores), \
+followed by a hint in parentheses, e.g. "Der Soldat stellt das Gewehr in ___ Schrank. (der)". \
+correct_answer is only the missing word(s), e.g. "den". The hint must never be identical to the answer.
+- "wahr_falsch": one German statement about the reading text or about the grammar rule. \
+correct_answer is exactly "wahr" or "falsch".
+- "schuettelsatz": the words of ONE German sentence in scrambled order, separated by " / ", \
+and the word that must stand first marked with an arrow, e.g. \
+"→ Gestern / die Rekruten / marschierten / zur Kaserne". \
+correct_answer is the full correct sentence, e.g. "Gestern marschierten die Rekruten zur Kaserne." \
+Choose sentences where, once the first word is fixed, only ONE word order is correct.
+
+Write correct, natural standard German, historically accurate content, and stay at the requested CEFR level."""
+
+
+def generate_next_lesson(curriculum_node, user_weak_topics: list[str]) -> GeneratedLessonSchema:
+    """Ask Gemini for a complete lesson for `curriculum_node` (a models.CurriculumNode).
+
+    `user_weak_topics` are grammar topics the learner recently got wrong; the lesson
+    reinforces them subtly (a few sentences / exercises), without changing its main focus.
+    Returns the validated lesson with unusable exercises removed. Map the exercise types
+    to the database values with EXERCISE_TYPE_MAP before saving.
+    """
+    weak = ", ".join(t for t in user_weak_topics if t) or "none recorded yet"
+    prompt = (
+        f"Write an engaging German lesson for CEFR level {curriculum_node.level}.\n\n"
+        f"Lesson {curriculum_node.order_index}: {curriculum_node.topic_title}\n"
+        f"Historical / military / STEM theme: {curriculum_node.historical_military_theme}\n"
+        f"Main grammar focus: {curriculum_node.grammar_focus}\n"
+        f"The learner's recent weak grammar topics: {weak}\n\n"
+        "Requirements:\n"
+        "- title: a short German lesson title.\n"
+        "- reading_text: 4 to 5 paragraphs in German telling a vivid, historically accurate story about the "
+        "theme. Use the main grammar focus many times, naturally. Also weave in a few sentences that "
+        "subtly practise the learner's weak topics (if any), without making them the focus.\n"
+        "- vocabulary: 8 to 12 important words from the text (nouns with article), translated into "
+        "Brazilian Portuguese, each with a short German example sentence.\n"
+        "- grammar_explanation_pt_br: a clear explanation of the main grammar focus in Brazilian Portuguese, "
+        "with rules, a small table or list of forms if useful, and German examples taken from the text.\n"
+        "- exercises: exactly 6 exercises — 2 lueckentext, 2 wahr_falsch and 2 schuettelsatz — that test the "
+        "main grammar focus and the text's content; at least one exercise should also touch a weak topic."
+    )
+    lesson = _generate_json(prompt, GeneratedLessonSchema, system=LESSON_SYSTEM)
+
+    exercises = []
+    for ex in lesson.exercises:
+        question, answer = ex.question_text.strip(), ex.correct_answer.strip()
+        if not question or not answer:
+            continue
+        if ex.exercise_type == "lueckentext":
+            if "___" not in question:
+                continue
+            hint = re.search(r"\(([^()]*)\)\s*$", question)
+            if hint and hint.group(1).strip().casefold() == answer.casefold():
+                continue  # the hint gives the answer away
+        elif ex.exercise_type == "wahr_falsch":
+            answer = answer.lower()
+            if answer not in ("wahr", "falsch"):
+                continue
+        elif ex.exercise_type == "schuettelsatz":
+            if " / " not in question:
+                continue
+        exercises.append(GeneratedExercise(exercise_type=ex.exercise_type, question_text=question, correct_answer=answer))
+    if len(exercises) < 4 or not lesson.reading_text.strip():
+        raise AIServiceError(502, "Gemini's lesson was incomplete (too few usable exercises). Please try again.")
+    lesson.exercises = exercises
+    return lesson

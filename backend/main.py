@@ -1,9 +1,12 @@
 """FastAPI application: health check, lessons, exercises and attempts."""
 
+import json
 import re
+import threading
 import uuid
+from collections import Counter
 from contextlib import asynccontextmanager
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, UploadFile
@@ -14,11 +17,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from sqlmodel import Field, Session, SQLModel, select
 
-from database import STORAGE_DIR, create_db_and_tables, get_session
+from curriculum import seed_curriculum
+from database import STORAGE_DIR, create_db_and_tables, engine, get_session
 from models import (
     Attempt,
     AttemptCreate,
     AttemptResult,
+    CurriculumNode,
+    CurriculumNodeRead,
     Exercise,
     ExerciseCreate,
     Lesson,
@@ -28,11 +34,13 @@ from models import (
     TrialRead,
 )
 from ai_service import (
+    EXERCISE_TYPE_MAP,
     AIServiceError,
     FreeTextCorrection,
     correct_german_text,
     extract_pdf_text,
     generate_exercises_from_text,
+    generate_next_lesson,
 )
 from generator import GeneratedLesson, GenerationError, generate_exercises
 from local_generator import generate_exercises_locally
@@ -42,12 +50,16 @@ LEVELS = {"A1", "A2", "B1", "B2", "C1", "C2"}
 EXERCISE_TYPES = {"gap-fill", "translation", "true-false"}
 MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
 PDF_DIR = STORAGE_DIR / "pdfs"
+REVIEW_INTERVAL = timedelta(days=7)  # a completed curriculum lesson is due for review after this
+WEAK_TOPICS_LOOKBACK = timedelta(days=30)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Runs once at startup: make sure tables and the storage folder exist.
     create_db_and_tables()
+    with Session(engine) as session:
+        seed_curriculum(session)  # inserts only missing nodes
     (STORAGE_DIR / "pdfs").mkdir(parents=True, exist_ok=True)
     yield
 
@@ -70,6 +82,14 @@ app.mount("/files", StaticFiles(directory=STORAGE_DIR), name="files")
 def normalize(text: str) -> str:
     """Lowercase, trim and collapse runs of whitespace into one space."""
     return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+def is_answer_correct(exercise: "Exercise", user_answer: str) -> bool:
+    given, expected = normalize(user_answer), normalize(exercise.correct_answer)
+    if exercise.exercise_type == "scrambled":
+        # Schüttelsatz: the learner rebuilds a whole sentence - don't fail them over the final "." / "!" / "?".
+        given, expected = given.rstrip(".!? "), expected.rstrip(".!? ")
+    return given == expected
 
 
 @app.get("/api/health")
@@ -352,7 +372,7 @@ def create_attempt(payload: AttemptCreate, session: Session = Depends(get_sessio
     attempt = Attempt(
         exercise_id=exercise.id,
         user_answer=payload.user_answer,
-        is_correct=normalize(payload.user_answer) == normalize(exercise.correct_answer),
+        is_correct=is_answer_correct(exercise, payload.user_answer),
         trial_id=trial.id,
     )
     session.add(attempt)
@@ -362,4 +382,137 @@ def create_attempt(payload: AttemptCreate, session: Session = Depends(get_sessio
         session.rollback()
         raise HTTPException(409, already)
     session.refresh(attempt)
-    return _attempt_result(attempt, exercise)
+    result = _attempt_result(attempt, exercise)
+
+    # Auto-progression: was this the answer that finished a curriculum lesson with 100%?
+    # (The answer is already saved, so a Gemini failure below never loses it.)
+    if attempt.is_correct and _trial_is_perfect(session, trial):
+        node = session.exec(select(CurriculumNode).where(CurriculumNode.lesson_id == trial.lesson_id)).first()
+        if node is not None:
+            _advance_curriculum(session, node, result)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Curriculum & automatic progression
+# ---------------------------------------------------------------------------
+
+# Lesson generation takes a while; this keeps two requests from generating the same
+# lesson twice at the same moment (one learner, so serialising them all is fine).
+_generation_lock = threading.Lock()
+
+
+def _trial_is_perfect(session: Session, trial: LessonTrial) -> bool:
+    """True when every exercise of the trial's lesson has been answered correctly in this trial."""
+    exercise_ids = set(session.exec(select(Exercise.id).where(Exercise.lesson_id == trial.lesson_id)).all())
+    correct_ids = set(
+        session.exec(select(Attempt.exercise_id).where(Attempt.trial_id == trial.id, Attempt.is_correct == True)).all()  # noqa: E712
+    )
+    return bool(exercise_ids) and exercise_ids <= correct_ids
+
+
+def _weak_topics(session: Session, limit: int = 3) -> list[str]:
+    """Grammar topics of the lessons with the most wrong answers in the last 30 days."""
+    since = datetime.now(timezone.utc) - WEAK_TOPICS_LOOKBACK
+    rows = session.exec(
+        select(Lesson.grammar_topic)
+        .join(Exercise, Exercise.lesson_id == Lesson.id)
+        .join(Attempt, Attempt.exercise_id == Exercise.id)
+        .where(Attempt.is_correct == False, Attempt.timestamp >= since)  # noqa: E712
+    ).all()
+    return [topic for topic, _ in Counter(rows).most_common(limit)]
+
+
+def _generate_lesson_for_node(session: Session, node: CurriculumNode) -> int:
+    """Generate (via Gemini) and save the lesson of `node`; returns the lesson id.
+
+    Does nothing if the node already has a lesson. Raises AIServiceError on failure.
+    """
+    with _generation_lock:
+        session.refresh(node)  # another request may have generated it while we waited
+        if node.lesson_id is not None:
+            return node.lesson_id
+
+        generated = generate_next_lesson(node, _weak_topics(session))
+        lesson = Lesson(
+            title=f"Lektion {node.order_index}: {generated.title.strip()}",
+            grammar_topic=node.grammar_focus,
+            level=node.level,
+            reading_text=generated.reading_text.strip(),
+            vocabulary_json=json.dumps([v.model_dump() for v in generated.vocabulary], ensure_ascii=False),
+            grammar_explanation_pt_br=generated.grammar_explanation_pt_br.strip(),
+        )
+        session.add(lesson)
+        session.flush()
+        for ex in generated.exercises:
+            session.add(
+                Exercise(
+                    lesson_id=lesson.id,
+                    exercise_type=EXERCISE_TYPE_MAP[ex.exercise_type],
+                    question_text=ex.question_text,
+                    correct_answer=ex.correct_answer,
+                )
+            )
+        node.lesson_id = lesson.id
+        node.is_unlocked = True
+        session.add(node)
+        session.commit()
+        return lesson.id
+
+
+def _advance_curriculum(session: Session, node: CurriculumNode, result: AttemptResult) -> None:
+    """Mark `node` completed (review due in 7 days), unlock the next node and make sure
+    its lesson exists. Fills the progression fields of `result`."""
+    now = datetime.now(timezone.utc)
+    node.is_completed = True
+    node.completed_at = node.completed_at or now
+    node.next_review_date = now + REVIEW_INTERVAL  # a repeated 100% pushes the review back again
+    session.add(node)
+    next_node = session.exec(
+        select(CurriculumNode).where(CurriculumNode.order_index > node.order_index).order_by(CurriculumNode.order_index)
+    ).first()
+    if next_node is not None:
+        next_node.is_unlocked = True
+        session.add(next_node)
+    session.commit()
+
+    result.lesson_completed = True
+    if next_node is None:
+        result.curriculum_finished = True
+        return
+    try:
+        result.next_lesson_id = _generate_lesson_for_node(session, next_node)
+    except AIServiceError as exc:
+        session.rollback()
+        result.generation_error = (
+            f"{exc.message} You can retry with POST /api/curriculum/{next_node.id}/generate-lesson."
+        )
+
+
+@app.get("/api/curriculum", response_model=list[CurriculumNodeRead])
+def list_curriculum(session: Session = Depends(get_session)):
+    """The learning path in order, with unlock/completion status and the generated lesson ids."""
+    nodes = session.exec(select(CurriculumNode).order_by(CurriculumNode.order_index)).all()
+    out = []
+    for node in nodes:  # SQLite drops the timezone; we always store UTC
+        item = CurriculumNodeRead.model_validate(node)
+        item.next_review_date = item.next_review_date and _as_utc(item.next_review_date)
+        item.completed_at = item.completed_at and _as_utc(item.completed_at)
+        out.append(item)
+    return out
+
+
+@app.post("/api/curriculum/{node_id}/generate-lesson", response_model=LessonWithExercises)
+def generate_curriculum_lesson(node_id: int, session: Session = Depends(get_session)):
+    """Generate the lesson of an UNLOCKED node (e.g. node 1 to start, or a retry after a
+    failed automatic generation). Returns the existing lesson if it was generated already."""
+    node = session.get(CurriculumNode, node_id)
+    if node is None:
+        raise HTTPException(404, "Curriculum node not found")
+    if not node.is_unlocked:
+        raise HTTPException(409, "This curriculum step is still locked - complete the previous lesson with 100% first.")
+    try:
+        lesson_id = _generate_lesson_for_node(session, node)
+    except AIServiceError as exc:
+        raise HTTPException(exc.status_code, exc.message)
+    return get_lesson(lesson_id, session)

@@ -8,7 +8,7 @@ export interface Lesson {
   pdf_file_path: string | null
 }
 
-export type ExerciseType = 'gap-fill' | 'translation' | 'true-false'
+export type ExerciseType = 'gap-fill' | 'translation' | 'true-false' | 'scrambled'
 
 export interface Exercise {
   id: number

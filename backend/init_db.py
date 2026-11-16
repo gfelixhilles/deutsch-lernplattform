@@ -9,6 +9,7 @@ import sys
 
 from sqlmodel import Session, select
 
+from curriculum import seed_curriculum
 from database import DB_PATH, STORAGE_DIR, create_db_and_tables, engine
 from models import Exercise, Lesson
 
@@ -109,3 +110,5 @@ if __name__ == "__main__":
     create_db_and_tables()
     write_sample_pdf(STORAGE_DIR / SAMPLE_PDF_RELATIVE)
     seed()
+    with Session(engine) as session:
+        print(f"Added {seed_curriculum(session)} curriculum node(s).")
