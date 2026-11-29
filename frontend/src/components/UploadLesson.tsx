@@ -335,14 +335,14 @@ export default function UploadLesson() {
                     rows={2}
                     value={row.question_text}
                     onChange={(e) => updateRow(row.key, { question_text: e.target.value })}
-                    placeholder={{ 'gap-fill': 'Ich fahre mit ___ Bus. (der)', translation: 'I am going home.', 'true-false': 'Nach „mit“ steht immer der Dativ.', scrambled: '→ Gestern / wir / marschierten' }[row.exercise_type]}
+                    placeholder={({ 'gap-fill': 'Ich fahre mit ___ Bus. (der)', translation: 'I am going home.', 'true-false': 'Nach „mit“ steht immer der Dativ.', scrambled: '→ Gestern / wir / marschierten' } as Record<string, string>)[row.exercise_type]}
                     aria-label={`Question ${i + 1}`}
                     className="input resize-y"
                   />
                   <input
                     value={row.correct_answer}
                     onChange={(e) => updateRow(row.key, { correct_answer: e.target.value })}
-                    placeholder={{ 'gap-fill': 'dem', translation: 'Ich gehe nach Hause.', 'true-false': 'wahr oder falsch', scrambled: 'Gestern marschierten wir.' }[row.exercise_type]}
+                    placeholder={({ 'gap-fill': 'dem', translation: 'Ich gehe nach Hause.', 'true-false': 'wahr oder falsch', scrambled: 'Gestern marschierten wir.' } as Record<string, string>)[row.exercise_type]}
                     aria-label={`Correct answer ${i + 1}`}
                     className="input"
                   />

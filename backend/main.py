@@ -1,10 +1,9 @@
 """FastAPI application: health check, lessons, exercises and attempts."""
 
 import json
+import logging
 import re
-import threading
 import uuid
-from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -31,27 +30,33 @@ from models import (
     LessonRead,
     LessonTrial,
     LessonWithExercises,
+    ReviewRequest,
+    ReviewResponse,
+    SrsDue,
     TrialRead,
 )
+from srs_service import card_read, create_cards_for_lesson, deck_stats, due_cards, process_review, seed_completed_lessons
 from ai_service import (
-    EXERCISE_TYPE_MAP,
+    FREE_WRITING_PASS_SCORE,
     AIServiceError,
     FreeTextCorrection,
     correct_german_text,
     extract_pdf_text,
     generate_exercises_from_text,
-    generate_next_lesson,
+    sentence_words,
 )
+from lesson_upgrade import create_lesson_for_node, upgrade_lesson
 from generator import GeneratedLesson, GenerationError, generate_exercises
 from local_generator import generate_exercises_locally
 from stats import Stats, compute_stats
+
+log = logging.getLogger("uvicorn.error")
 
 LEVELS = {"A1", "A2", "B1", "B2", "C1", "C2"}
 EXERCISE_TYPES = {"gap-fill", "translation", "true-false"}
 MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
 PDF_DIR = STORAGE_DIR / "pdfs"
 REVIEW_INTERVAL = timedelta(days=7)  # a completed curriculum lesson is due for review after this
-WEAK_TOPICS_LOOKBACK = timedelta(days=30)
 
 
 @asynccontextmanager
@@ -60,6 +65,9 @@ async def lifespan(app: FastAPI):
     create_db_and_tables()
     with Session(engine) as session:
         seed_curriculum(session)  # inserts only missing nodes
+        seeded = seed_completed_lessons(session)  # flashcards for lessons completed before the SRS existed
+        if seeded:
+            log.info("SRS: %d review cards created for already completed lessons", seeded)
     (STORAGE_DIR / "pdfs").mkdir(parents=True, exist_ok=True)
     yield
 
@@ -68,7 +76,8 @@ app = FastAPI(title="Deutsch Lernplattform API", version="0.1.0", lifespan=lifes
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    # Any port on this machine: Vite moves to 5174, 5175, ... when 5173 is already taken.
+    allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -85,10 +94,11 @@ def normalize(text: str) -> str:
 
 
 def is_answer_correct(exercise: "Exercise", user_answer: str) -> bool:
+    """Deterministic grading of every format except "free-writing" (see create_attempt)."""
     given, expected = normalize(user_answer), normalize(exercise.correct_answer)
     if exercise.exercise_type == "scrambled":
-        # Schüttelsatz: the learner rebuilds a whole sentence - don't fail them over the final "." / "!" / "?".
-        given, expected = given.rstrip(".!? "), expected.rstrip(".!? ")
+        # Schüttelsatz: only the ORDER of the words counts - the word chips carry no punctuation.
+        given, expected = " ".join(sentence_words(given)), " ".join(sentence_words(expected))
     return given == expected
 
 
@@ -102,14 +112,29 @@ def list_lessons(session: Session = Depends(get_session)):
     return session.exec(select(Lesson).order_by(Lesson.level, Lesson.id)).all()
 
 
-@app.get("/api/lessons/{lesson_id}", response_model=LessonWithExercises)
-def get_lesson(lesson_id: int, session: Session = Depends(get_session)):
+def _load_lesson(lesson_id: int, session: Session) -> Lesson:
     lesson = session.exec(
         select(Lesson).where(Lesson.id == lesson_id).options(selectinload(Lesson.exercises))
     ).first()
     if lesson is None:
         raise HTTPException(status_code=404, detail="Lesson not found")
     return lesson
+
+
+@app.get("/api/lessons/{lesson_id}", response_model=LessonWithExercises)
+def get_lesson(lesson_id: int, session: Session = Depends(get_session)):
+    """A lesson with its exercises - always in the rich format.
+
+    A lesson still in an older format (no reading sections / grammar diagram, or not all five
+    exercise formats) is upgraded with Gemini BEFORE it is returned, and saved. That first request
+    can take a few minutes; if Gemini fails, the lesson is returned as it is and the upgrade is
+    tried again later. Plain `def`, so the slow call runs in a worker thread.
+    """
+    if session.get(Lesson, lesson_id) is None:
+        raise HTTPException(status_code=404, detail="Lesson not found")
+    upgrade_lesson(session, lesson_id)
+    session.expire_all()
+    return _load_lesson(lesson_id, session)
 
 
 def _safe_pdf_name(original: Optional[str]) -> str:
@@ -175,7 +200,7 @@ async def create_lesson(
         )
     session.commit()
     session.refresh(lesson)
-    return get_lesson(lesson.id, session)
+    return _load_lesson(lesson.id, session)
 
 
 def _read_uploaded_pdf(pdf: UploadFile) -> bytes:
@@ -267,7 +292,7 @@ def generate_lesson_exercises_with_gemini(
         )
     session.commit()
     session.expire_all()  # make sure the reload below includes the new rows
-    return get_lesson(lesson_id, session)
+    return _load_lesson(lesson_id, session)
 
 
 class FreeTextRequest(SQLModel):
@@ -310,7 +335,17 @@ def _attempt_result(attempt: Attempt, exercise: Exercise) -> AttemptResult:
         is_correct=attempt.is_correct,
         timestamp=_as_utc(attempt.timestamp),
         correct_answer=exercise.correct_answer,
+        explanation_pt_br=exercise.explanation_pt_br,
+        correction=_correction(attempt),
     )
+
+
+def _correction(attempt: Attempt) -> Optional[dict]:
+    try:
+        data = json.loads(attempt.feedback_json) if attempt.feedback_json else None
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _trial_read(session: Session, trial: LessonTrial) -> TrialRead:
@@ -351,7 +386,12 @@ def latest_trial(lesson_id: int, session: Session = Depends(get_session)):
 @app.post("/api/attempts", response_model=AttemptResult, status_code=201)
 def create_attempt(payload: AttemptCreate, session: Session = Depends(get_session)):
     """Save ONE answer to an exercise within a lesson trial. A second answer to the
-    same exercise in the same trial is refused (409) - start a new trial instead."""
+    same exercise in the same trial is refused (409) - start a new trial instead.
+
+    Lückentext, Wahr/Falsch, Multiple Choice and Schüttelsatz are graded by comparison with the
+    stored answer. Freies Schreiben goes to the Gemini tutor (correct_german_text) and counts as
+    correct from FREE_WRITING_PASS_SCORE (6/10) on; its correction is saved with the answer.
+    """
     exercise = session.get(Exercise, payload.exercise_id)
     if exercise is None:
         raise HTTPException(status_code=404, detail="Exercise not found")
@@ -369,11 +409,26 @@ def create_attempt(payload: AttemptCreate, session: Session = Depends(get_sessio
     ).first():
         raise HTTPException(409, already)
 
+    feedback_json = None
+    if exercise.exercise_type == "free-writing":
+        lesson = session.get(Lesson, exercise.lesson_id)
+        try:  # nothing is saved if the tutor is unreachable - the learner can simply submit again
+            correction = correct_german_text(
+                payload.user_answer, task=exercise.question_text, grammar_focus=lesson.grammar_topic, level=lesson.level
+            )
+        except AIServiceError as exc:
+            raise HTTPException(exc.status_code, exc.message)
+        is_correct = correction.score >= FREE_WRITING_PASS_SCORE
+        feedback_json = correction.model_dump_json()
+    else:
+        is_correct = is_answer_correct(exercise, payload.user_answer)
+
     attempt = Attempt(
         exercise_id=exercise.id,
         user_answer=payload.user_answer,
-        is_correct=is_answer_correct(exercise, payload.user_answer),
+        is_correct=is_correct,
         trial_id=trial.id,
+        feedback_json=feedback_json,
     )
     session.add(attempt)
     try:
@@ -387,6 +442,12 @@ def create_attempt(payload: AttemptCreate, session: Session = Depends(get_sessio
     # Auto-progression: was this the answer that finished a curriculum lesson with 100%?
     # (The answer is already saved, so a Gemini failure below never loses it.)
     if attempt.is_correct and _trial_is_perfect(session, trial):
+        # Every lesson finished with 100% feeds the spaced-repetition deck (cards due tomorrow).
+        try:
+            create_cards_for_lesson(session, session.get(Lesson, trial.lesson_id))
+        except Exception:  # the deck is a bonus - never fail the answer because of it
+            session.rollback()
+            log.exception("SRS: could not create review cards for lesson %d", trial.lesson_id)
         node = session.exec(select(CurriculumNode).where(CurriculumNode.lesson_id == trial.lesson_id)).first()
         if node is not None:
             _advance_curriculum(session, node, result)
@@ -397,11 +458,6 @@ def create_attempt(payload: AttemptCreate, session: Session = Depends(get_sessio
 # Curriculum & automatic progression
 # ---------------------------------------------------------------------------
 
-# Lesson generation takes a while; this keeps two requests from generating the same
-# lesson twice at the same moment (one learner, so serialising them all is fine).
-_generation_lock = threading.Lock()
-
-
 def _trial_is_perfect(session: Session, trial: LessonTrial) -> bool:
     """True when every exercise of the trial's lesson has been answered correctly in this trial."""
     exercise_ids = set(session.exec(select(Exercise.id).where(Exercise.lesson_id == trial.lesson_id)).all())
@@ -409,55 +465,6 @@ def _trial_is_perfect(session: Session, trial: LessonTrial) -> bool:
         session.exec(select(Attempt.exercise_id).where(Attempt.trial_id == trial.id, Attempt.is_correct == True)).all()  # noqa: E712
     )
     return bool(exercise_ids) and exercise_ids <= correct_ids
-
-
-def _weak_topics(session: Session, limit: int = 3) -> list[str]:
-    """Grammar topics of the lessons with the most wrong answers in the last 30 days."""
-    since = datetime.now(timezone.utc) - WEAK_TOPICS_LOOKBACK
-    rows = session.exec(
-        select(Lesson.grammar_topic)
-        .join(Exercise, Exercise.lesson_id == Lesson.id)
-        .join(Attempt, Attempt.exercise_id == Exercise.id)
-        .where(Attempt.is_correct == False, Attempt.timestamp >= since)  # noqa: E712
-    ).all()
-    return [topic for topic, _ in Counter(rows).most_common(limit)]
-
-
-def _generate_lesson_for_node(session: Session, node: CurriculumNode) -> int:
-    """Generate (via Gemini) and save the lesson of `node`; returns the lesson id.
-
-    Does nothing if the node already has a lesson. Raises AIServiceError on failure.
-    """
-    with _generation_lock:
-        session.refresh(node)  # another request may have generated it while we waited
-        if node.lesson_id is not None:
-            return node.lesson_id
-
-        generated = generate_next_lesson(node, _weak_topics(session))
-        lesson = Lesson(
-            title=f"Lektion {node.order_index}: {generated.title.strip()}",
-            grammar_topic=node.grammar_focus,
-            level=node.level,
-            reading_text=generated.reading_text.strip(),
-            vocabulary_json=json.dumps([v.model_dump() for v in generated.vocabulary], ensure_ascii=False),
-            grammar_explanation_pt_br=generated.grammar_explanation_pt_br.strip(),
-        )
-        session.add(lesson)
-        session.flush()
-        for ex in generated.exercises:
-            session.add(
-                Exercise(
-                    lesson_id=lesson.id,
-                    exercise_type=EXERCISE_TYPE_MAP[ex.exercise_type],
-                    question_text=ex.question_text,
-                    correct_answer=ex.correct_answer,
-                )
-            )
-        node.lesson_id = lesson.id
-        node.is_unlocked = True
-        session.add(node)
-        session.commit()
-        return lesson.id
 
 
 def _advance_curriculum(session: Session, node: CurriculumNode, result: AttemptResult) -> None:
@@ -481,7 +488,7 @@ def _advance_curriculum(session: Session, node: CurriculumNode, result: AttemptR
         result.curriculum_finished = True
         return
     try:
-        result.next_lesson_id = _generate_lesson_for_node(session, next_node)
+        result.next_lesson_id = create_lesson_for_node(session, next_node)
     except AIServiceError as exc:
         session.rollback()
         result.generation_error = (
@@ -512,7 +519,37 @@ def generate_curriculum_lesson(node_id: int, session: Session = Depends(get_sess
     if not node.is_unlocked:
         raise HTTPException(409, "This curriculum step is still locked - complete the previous lesson with 100% first.")
     try:
-        lesson_id = _generate_lesson_for_node(session, node)
+        lesson_id = create_lesson_for_node(session, node)
     except AIServiceError as exc:
         raise HTTPException(exc.status_code, exc.message)
-    return get_lesson(lesson_id, session)
+    return _load_lesson(lesson_id, session)
+
+
+# ---------------------------------------------------------------------------
+# Spaced repetition (SM-2) - see srs_service.py
+# ---------------------------------------------------------------------------
+
+@app.get("/api/srs/due", response_model=SrsDue)
+def srs_due(session: Session = Depends(get_session)):
+    """All cards due now (the longest-overdue first) plus deck statistics."""
+    stats = deck_stats(session)
+    return SrsDue(**stats.model_dump(), cards=due_cards(session))
+
+
+@app.post("/api/srs/review/{card_id}", response_model=ReviewResponse)
+def srs_review(card_id: int, payload: ReviewRequest, session: Session = Depends(get_session)):
+    """Rate one card: 1 Again · 2 Hard · 3 Good · 4 Easy. Returns the rescheduled card,
+    the updated statistics and the next due card."""
+    try:
+        card = process_review(session, card_id, payload.rating)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    lesson = session.get(Lesson, card.lesson_id)
+    upcoming = due_cards(session, limit=1, exclude_id=card.id)
+    return ReviewResponse(
+        card=card_read(card, lesson.title if lesson else ""),
+        stats=deck_stats(session),
+        next_card=upcoming[0] if upcoming else None,
+    )

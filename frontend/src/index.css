@@ -3,7 +3,13 @@
 @tailwind utilities;
 
 body {
-  @apply bg-stone-50 text-de-ink antialiased;
+  @apply bg-de-paper font-sans text-de-ink antialiased;
+}
+
+@layer base {
+  a:focus-visible {
+    @apply rounded-sm outline outline-2 outline-offset-2 outline-de-black;
+  }
 }
 
 @layer components {
@@ -26,18 +32,70 @@ body {
   }
 
   .btn-primary {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-de-red px-4 py-2 font-medium text-white transition hover:bg-de-red-dark focus:outline-none focus-visible:ring-2 focus-visible:ring-de-gold focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-de-black px-4 py-2 font-medium text-white transition-colors hover:bg-black focus:outline-none focus-visible:ring-2 focus-visible:ring-de-black focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50;
   }
   .btn-secondary {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-stone-300 bg-white px-4 py-2 font-medium text-de-ink transition hover:border-de-black hover:bg-stone-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-de-gold;
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-de-line bg-white px-4 py-2 font-medium text-de-ink transition-colors hover:border-de-black focus:outline-none focus-visible:ring-2 focus-visible:ring-de-black focus-visible:ring-offset-2;
   }
   .input {
     @apply w-full rounded-md border border-stone-300 bg-white px-3 py-2 focus:border-de-black focus:outline-none focus:ring-2 focus:ring-de-gold;
   }
   .card {
-    @apply rounded-lg border border-stone-200 bg-white shadow-sm;
+    @apply rounded-[10px] border border-de-line bg-white;
   }
+  /* CEFR level (A1…C2): a classification, so a plain outlined tag */
   .level-badge {
-    @apply rounded-full bg-de-gold px-2.5 py-0.5 text-xs font-bold text-de-black;
+    @apply inline-block rounded border border-de-ink/25 px-1.5 py-px font-condensed text-[13px] font-semibold text-de-ink;
+  }
+}
+
+/* Printing / "Save as PDF": only the e-book page of a lesson (LessonEbookReader) goes on paper.
+   Navigation, the lesson bar and the exercise panel are hidden with Tailwind's print:hidden. */
+@media print {
+  @page {
+    size: A4;
+    margin: 18mm 16mm;
+  }
+  html,
+  body {
+    background: #fff !important;
+  }
+  .ebook-page {
+    max-width: none;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: #fff !important; /* the warm paper tone is for the screen only */
+    font-size: 11pt;
+    /* keep the striped rows and highlighted endings */
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  /* Never leave a heading alone at the bottom of a page, never cut a row or a quote in two */
+  .ebook-page h1,
+  .ebook-page h2,
+  .ebook-page h3,
+  .ebook-page h4,
+  .ebook-page h5 {
+    break-after: avoid;
+  }
+  .ebook-page tr,
+  .ebook-page blockquote,
+  .ebook-page li,
+  .ebook-page figure,
+  .ebook-page .historical-note {
+    break-inside: avoid;
+  }
+  .ebook-page figure img {
+    max-height: 105mm; /* a picture never takes more than ~40% of an A4 page */
+    object-fit: contain;
+  }
+  .ebook-page thead {
+    display: table-header-group; /* repeat table headers on each page */
+  }
+  .ebook-page p {
+    orphans: 3;
+    widows: 3;
   }
 }

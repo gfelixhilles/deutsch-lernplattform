@@ -22,11 +22,15 @@ export function longDate(isoDay: string): string {
   })
 }
 
-const rtf = new Intl.RelativeTimeFormat('de', { numeric: 'auto' })
+const RTF = {
+  de: new Intl.RelativeTimeFormat('de', { numeric: 'auto' }),
+  pt: new Intl.RelativeTimeFormat('pt-BR', { numeric: 'auto' }),
+}
 
-/** ISO timestamp -> "vor 5 Minuten", "gestern", … */
-export function relativeTime(iso: string | null): string {
-  if (!iso) return 'noch nie'
+/** ISO timestamp -> "vor 5 Minuten", "gestern", … (pt: "há 5 minutos", "amanhã", …) */
+export function relativeTime(iso: string | null, locale: 'de' | 'pt' = 'de'): string {
+  if (!iso) return locale === 'de' ? 'noch nie' : 'nunca'
+  const rtf = RTF[locale]
   const seconds = (new Date(iso).getTime() - Date.now()) / 1000
   const units: [Intl.RelativeTimeFormatUnit, number][] = [
     ['year', 31536000],
@@ -39,7 +43,7 @@ export function relativeTime(iso: string | null): string {
   for (const [unit, size] of units) {
     if (Math.abs(seconds) >= size) return rtf.format(Math.round(seconds / size), unit)
   }
-  return 'gerade eben'
+  return locale === 'de' ? 'gerade eben' : 'agora'
 }
 
 export function formatBytes(bytes: number): string {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { ArrowLeft, FileText, Loader2, RotateCcw, Sparkles, Trophy } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Loader2, RotateCcw, Sparkles, Trophy } from 'lucide-react'
 import {
   errorMessage,
   fetchLatestTrial,
@@ -13,6 +13,7 @@ import {
 import type { AttemptResult, LessonWithExercises, Trial } from '../types'
 import ExerciseCard from './ExerciseCard'
 import FreeTextExercise from './FreeTextExercise'
+import LessonEbookReader from './LessonEbookReader'
 
 export default function LessonView() {
   const id = Number(useParams().lessonId)
@@ -27,6 +28,10 @@ export default function LessonView() {
   const [restarting, setRestarting] = useState(false)
   const [trialError, setTrialError] = useState<string | null>(null)
   const exercisesTop = useRef<HTMLDivElement>(null)
+  const [slowId, setSlowId] = useState<number | null>(null) // lesson the backend is still writing / upgrading
+  const [finishing, setFinishing] = useState(false) // the answer that may complete the lesson is being saved
+  // What the backend reported when a try reached 100%: the next curriculum lesson (written automatically).
+  const [progressed, setProgressed] = useState<{ lessonId: number; result: AttemptResult } | null>(null)
 
   async function currentTrial(): Promise<Trial> {
     if (trial && trial.lesson_id === id) return trial
@@ -36,11 +41,21 @@ export default function LessonView() {
 
   async function handleAnswer(exerciseId: number, value: string) {
     const t = await currentTrial()
-    const result = await submitAttempt(t.id, exerciseId, value)
-    setTrial((prev) => {
-      const base = prev && prev.id === t.id ? prev : t
-      return { ...base, answers: [...base.answers.filter((a) => a.exercise_id !== exerciseId), result] }
-    })
+    // The last open answer of a so-far perfect try: if it is right, the backend also writes the next lesson.
+    const others = (lesson?.exercises ?? []).filter((e) => e.id !== exerciseId)
+    const given = new Map((trial?.id === t.id ? trial.answers : t.answers).map((a) => [a.exercise_id, a]))
+    const last = others.every((e) => given.get(e.id)?.is_correct)
+    if (last) setFinishing(true)
+    try {
+      const result = await submitAttempt(t.id, exerciseId, value)
+      if (result.lesson_completed) setProgressed({ lessonId: id, result })
+      setTrial((prev) => {
+        const base = prev && prev.id === t.id ? prev : t
+        return { ...base, answers: [...base.answers.filter((a) => a.exercise_id !== exerciseId), result] }
+      })
+    } finally {
+      if (last) setFinishing(false)
+    }
   }
 
   async function handleRetry() {
@@ -77,6 +92,7 @@ export default function LessonView() {
 
   useEffect(() => {
     pendingTrial.current = null
+    const slow = window.setTimeout(() => setSlowId(id), 4000)
     // Load the lesson AND your latest try, so a reload doesn't give you a free second answer.
     Promise.all([fetchLesson(id), fetchLatestTrial(id)])
       .then(([l, t]) => {
@@ -84,6 +100,8 @@ export default function LessonView() {
         setLesson(l)
       })
       .catch(() => setFailedId(id))
+      .finally(() => window.clearTimeout(slow))
+    return () => window.clearTimeout(slow)
   }, [id])
 
   if (failedId === id) {
@@ -92,8 +110,16 @@ export default function LessonView() {
   // Show the spinner until the lesson for the *current* URL has arrived.
   if (!lesson || lesson.id !== id) {
     return (
-      <div className="flex items-center gap-2 p-8 text-stone-500">
-        <Loader2 className="h-4 w-4 animate-spin" /> Loading…
+      <div className="p-8 text-stone-500" role="status">
+        <p className="flex items-center gap-2">
+          <Loader2 className="h-4 w-4 animate-spin" /> Loading…
+        </p>
+        {slowId === id && (
+          <p className="mt-3 max-w-prose text-sm">
+            Die Lektion wird gerade automatisch aufbereitet (Lesetext, Bilder, Grammatik und Übungen). Beim ersten
+            Öffnen kann das ein paar Minuten dauern — bitte lass diese Seite offen.
+          </p>
+        )}
       </div>
     )
   }
@@ -105,11 +131,13 @@ export default function LessonView() {
   const correct = lesson.exercises.filter((e) => answers.get(e.id)?.is_correct).length
   const mistakes = answered - correct
   const complete = total > 0 && answered === total
+  // Lessons with a "Freies Schreiben" exercise have the AI tutor inside the exercise list already.
+  const hasFreeWriting = lesson.exercises.some((e) => e.exercise_type === 'free-writing')
 
   return (
-    <div className="flex flex-1 flex-col">
+    <div className="flex flex-1 flex-col print:block">
       {/* Lesson header */}
-      <div className="flex items-center gap-3 border-b border-stone-200 bg-white px-4 py-3">
+      <div className="flex items-center gap-3 border-b border-stone-200 bg-white px-4 py-3 print:hidden">
         <Link to="/lessons" className="rounded p-1 text-stone-500 hover:bg-stone-100 hover:text-de-ink" aria-label="Back to lessons">
           <ArrowLeft className="h-5 w-5" />
         </Link>
@@ -118,9 +146,9 @@ export default function LessonView() {
         <span className="hidden text-sm text-stone-500 sm:inline">{lesson.grammar_topic}</span>
       </div>
 
-      {/* Split screen: PDF left, exercises right (stacked on small screens) */}
-      <div className="grid flex-1 grid-cols-1 lg:grid-cols-2">
-        <section className="flex min-h-[60vh] flex-col border-stone-200 bg-stone-100 lg:border-r">
+      {/* Split screen: PDF or e-book left, exercises right (stacked on small screens) */}
+      <div className="grid flex-1 grid-cols-1 lg:grid-cols-2 print:block">
+        <section className="flex min-h-[60vh] flex-col border-stone-200 bg-stone-100 lg:border-r print:block print:min-h-0 print:border-0 print:bg-white">
           {lesson.pdf_file_path ? (
             <iframe
               src={pdfUrl(lesson.pdf_file_path)}
@@ -128,14 +156,11 @@ export default function LessonView() {
               className="h-full w-full flex-1"
             />
           ) : (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 text-stone-400">
-              <FileText className="h-12 w-12" />
-              <p>No PDF attached to this lesson.</p>
-            </div>
+            <LessonEbookReader lesson={lesson} />
           )}
         </section>
 
-        <section className="overflow-y-auto p-4 lg:p-6">
+        <section className="overflow-y-auto p-4 lg:p-6 print:hidden">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <h2 className="flex items-center gap-2 text-lg font-semibold">
               <span className="flag-stripe h-5 w-1.5 rounded-sm" /> Übungen
@@ -197,13 +222,29 @@ export default function LessonView() {
             </ol>
           )}
 
-          {complete && (
-            <TrialResult correct={correct} total={total} restarting={restarting} onRetry={handleRetry} />
+          {finishing && (
+            <p role="status" className="mt-4 flex items-start gap-2 rounded-md border border-de-gold bg-de-gold-soft p-3 text-sm">
+              <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin" />
+              Letzte Antwort wird geprüft. Wenn alles richtig ist, wird gleich die nächste Lektion geschrieben — das
+              kann ein paar Minuten dauern.
+            </p>
           )}
 
-          <div className="mt-8">
-            <FreeTextExercise topic={lesson.grammar_topic} />
-          </div>
+          {complete && (
+            <TrialResult
+              correct={correct}
+              total={total}
+              restarting={restarting}
+              onRetry={handleRetry}
+              progression={progressed?.lessonId === id ? progressed.result : null}
+            />
+          )}
+
+          {!hasFreeWriting && (
+            <div className="mt-8">
+              <FreeTextExercise topic={lesson.grammar_topic} />
+            </div>
+          )}
         </section>
       </div>
     </div>
@@ -276,8 +317,14 @@ function TrialBar(props: {
 }
 
 /** Shown when every exercise of the try is answered. */
-function TrialResult(props: { correct: number; total: number; restarting: boolean; onRetry: () => void }) {
-  const { correct, total } = props
+function TrialResult(props: {
+  correct: number
+  total: number
+  restarting: boolean
+  onRetry: () => void
+  progression: AttemptResult | null
+}) {
+  const { correct, total, progression } = props
   const perfect = correct === total
   return (
     <div
@@ -303,6 +350,19 @@ function TrialResult(props: { correct: number; total: number; restarting: boolea
           onRetry={props.onRetry}
         />
       </div>
+      {perfect && progression?.next_lesson_id != null && (
+        <Link to={`/lessons/${progression.next_lesson_id}`} className="btn-primary mt-4">
+          Weiter zur nächsten Lektion <ArrowRight className="h-4 w-4" />
+        </Link>
+      )}
+      {perfect && progression?.curriculum_finished && (
+        <p className="mt-3 text-sm text-stone-700">Das war die letzte Lektion des Lehrplans. Glückwunsch!</p>
+      )}
+      {perfect && progression?.generation_error && (
+        <p className="mt-3 text-sm text-de-red-dark">
+          Die nächste Lektion konnte noch nicht geschrieben werden: {progression.generation_error}
+        </p>
+      )}
     </div>
   )
 }

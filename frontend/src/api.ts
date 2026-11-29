@@ -7,6 +7,9 @@ import type {
   Lesson,
   LessonWithExercises,
   NewLesson,
+  ReviewResponse,
+  SrsDue,
+  SrsRating,
   Stats,
   Trial,
 } from './types'
@@ -100,6 +103,18 @@ export async function fetchStats(): Promise<Stats> {
   // JS reports minutes WEST of UTC; the backend wants minutes EAST.
   const tzOffset = -new Date().getTimezoneOffset()
   const { data } = await client.get<Stats>('/stats', { params: { tz_offset_minutes: tzOffset } })
+  return data
+}
+
+/** Spaced repetition: the cards due now (oldest first) plus deck statistics. */
+export async function fetchSrsDue(): Promise<SrsDue> {
+  const { data } = await client.get<SrsDue>('/srs/due')
+  return data
+}
+
+/** Rate one flashcard (SM-2); returns its new schedule, the updated stats and the next due card. */
+export async function reviewCard(cardId: number, rating: SrsRating): Promise<ReviewResponse> {
+  const { data } = await client.post<ReviewResponse>(`/srs/review/${cardId}`, { rating })
   return data
 }
 

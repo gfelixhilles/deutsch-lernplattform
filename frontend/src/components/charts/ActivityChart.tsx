@@ -32,7 +32,7 @@ export default function ActivityChart({ data }: Props) {
     <div>
       <div className="flex gap-2">
         {/* Y axis labels */}
-        <div className="relative h-44 w-6 shrink-0 text-right text-xs text-stone-500">
+        <div className="relative h-44 w-6 shrink-0 text-right text-xs text-de-slate">
           {ticks.map((t) => (
             <span key={t} className="absolute right-0 translate-y-1/2 leading-none" style={{ bottom: `${(t / top) * 100}%` }}>
               {t}
@@ -45,7 +45,7 @@ export default function ActivityChart({ data }: Props) {
           {ticks.map((t) => (
             <div
               key={t}
-              className={`absolute inset-x-0 h-px ${t === 0 ? 'bg-stone-300' : 'bg-stone-100'}`}
+              className={`absolute inset-x-0 h-px ${t === 0 ? 'bg-stone-300' : 'bg-de-line'}`}
               style={{ bottom: `${(t / top) * 100}%` }}
             />
           ))}
@@ -91,7 +91,7 @@ export default function ActivityChart({ data }: Props) {
       </div>
 
       {/* X axis: first day, weekly marks, today */}
-      <div className="ml-8 mt-1 flex gap-[2px] text-xs text-stone-500">
+      <div className="ml-8 mt-1 flex gap-[2px] text-xs text-de-slate">
         {data.map((d, i) => (
           <span key={d.date} className="flex-1 whitespace-nowrap text-center">
             {i === data.length - 1 ? 'Heute' : (data.length - 1 - i) % 7 === 0 ? shortDate(d.date) : ''}
@@ -100,12 +100,12 @@ export default function ActivityChart({ data }: Props) {
       </div>
 
       <details className="mt-3 text-sm">
-        <summary className="cursor-pointer text-stone-500 hover:text-de-ink">Als Tabelle anzeigen</summary>
+        <summary className="cursor-pointer text-de-slate hover:text-de-ink">Als Tabelle anzeigen</summary>
         {studiedDays.length === 0 ? (
-          <p className="mt-2 text-stone-500">Keine Aktivität in diesem Zeitraum.</p>
+          <p className="mt-2 text-de-slate">Keine Aktivität in diesem Zeitraum.</p>
         ) : (
           <table className="mt-2 w-full text-left">
-            <thead className="text-stone-500">
+            <thead className="text-de-slate">
               <tr>
                 <th className="py-1 font-medium">Tag</th>
                 <th className="py-1 text-right font-medium">Antworten</th>
@@ -115,7 +115,7 @@ export default function ActivityChart({ data }: Props) {
             </thead>
             <tbody>
               {studiedDays.map((d) => (
-                <tr key={d.date} className="border-t border-stone-100">
+                <tr key={d.date} className="border-t border-de-line">
                   <td className="py-1">{longDate(d.date)}</td>
                   <td className="py-1 text-right tabular-nums">{d.attempts}</td>
                   <td className="py-1 text-right tabular-nums">{d.correct}</td>

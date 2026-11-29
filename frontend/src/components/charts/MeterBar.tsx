@@ -13,9 +13,9 @@ export default function MeterBar({ label, value, valueLabel, detail }: Props) {
   const width = value == null ? 0 : Math.max(0, Math.min(1, value)) * 100
   return (
     <div className="flex items-center gap-3 text-sm" title={detail}>
-      <span className="w-28 shrink-0 truncate text-stone-600">{label}</span>
+      <span className="w-28 shrink-0 truncate text-de-slate">{label}</span>
       <div
-        className="h-2.5 flex-1 overflow-hidden rounded-full bg-stone-100"
+        className="h-2 flex-1 overflow-hidden rounded-full bg-de-line"
         role="meter"
         aria-label={label}
         aria-valuemin={0}

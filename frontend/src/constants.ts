@@ -7,13 +7,27 @@ export const EXERCISE_TYPES: ExerciseType[] = ['gap-fill', 'translation', 'true-
 export const TYPE_LABELS: Record<string, string> = {
   'gap-fill': 'Lückentext',
   translation: 'Übersetzung',
-  'true-false': 'Wahr/Falsch',
+  'true-false': 'Richtig/Falsch',
+  'multiple-choice': 'Multiple Choice',
   scrambled: 'Schüttelsatz',
+  'free-writing': 'Freies Schreiben',
 }
 
 export const TYPE_INSTRUCTIONS: Record<string, string> = {
   'gap-fill': 'Fill in the gap.',
   translation: 'Translate into German.',
   'true-false': 'Is the statement true or false?',
-  scrambled: 'Write the whole sentence in the right order, starting with the word marked →.',
+  'multiple-choice': 'Choose the one right answer.',
+  scrambled: 'Click the words in the right order.',
+  'free-writing': 'The AI tutor corrects your text — 6/10 or more passes.',
+}
+
+/** A free-writing answer counts as solved from this score on (must match backend/ai_service.py). */
+export const FREE_WRITING_PASS_SCORE = 6
+
+/** Colour of a noun's gender, used for der/die/das badges (lesson vocabulary, flashcards). */
+export const GENDER_BADGE: Record<'der' | 'die' | 'das', string> = {
+  der: 'bg-blue-100 text-blue-900 ring-blue-300',
+  die: 'bg-rose-100 text-rose-900 ring-rose-300',
+  das: 'bg-emerald-100 text-emerald-900 ring-emerald-300',
 }

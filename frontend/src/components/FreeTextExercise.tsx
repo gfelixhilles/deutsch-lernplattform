@@ -79,7 +79,7 @@ function scoreStyle(score: number) {
   return { label: 'Weiter üben!', bar: 'bg-de-red', text: 'text-de-red-dark' }
 }
 
-function CorrectionResult({ original, result }: { original: string; result: FreeTextCorrection }) {
+export function CorrectionResult({ original, result }: { original: string; result: FreeTextCorrection }) {
   const score = Math.max(0, Math.min(10, Math.round(result.score)))
   const style = scoreStyle(score)
   const unchanged = original.trim() === result.corrected_text.trim()

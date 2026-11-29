@@ -1,8 +1,10 @@
 """Database tables (SQLModel) and API response schemas."""
 
+import json
 from datetime import datetime, timezone
 from typing import Optional
 
+from sqlalchemy import Column, Text, UniqueConstraint
 from sqlmodel import Field, Relationship, SQLModel
 
 
@@ -22,9 +24,20 @@ class Lesson(SQLModel, table=True):
     level: str = Field(index=True)  # e.g. "A2", "B1"
     pdf_file_path: Optional[str] = None  # relative to backend/storage/
     # Filled for lessons Gemini generated from the curriculum (no PDF):
-    reading_text: Optional[str] = None
-    vocabulary_json: Optional[str] = None  # JSON list of {word, translation, example}
-    grammar_explanation_pt_br: Optional[str] = None
+    reading_text: Optional[str] = None  # plain text of the reading sections (no picture markers)
+    # JSON list of {word, article_gender, plural, translation_pt_br, example_sentence}
+    # (lessons generated before v0.4: {word, translation, example})
+    vocabulary_json: Optional[str] = None
+    grammar_explanation_pt_br: Optional[str] = None  # GitHub-flavoured Markdown
+    # Rich illustrated content (v0.4) - serialised JSON, see ai_service.lesson_columns():
+    # list of {subheading, german_text, historical_note_pt_br}; german_text contains picture
+    # markers like [WIKIPEDIA_IMG_1] / [AI_ILLUSTRATION_2] as their own paragraphs
+    reading_sections_json: Optional[str] = None
+    grammar_diagram_mermaid: Optional[str] = None  # Mermaid flowchart source
+    # list of {marker, title, image_url, page_url, description, artist, license, query}
+    wikimedia_images_json: Optional[str] = None
+    # list of {marker, title, svg_code, caption_pt_br} (svg_code already sanitised)
+    ai_illustrations_json: Optional[str] = None
 
     exercises: list["Exercise"] = Relationship(back_populates="lesson")
 
@@ -61,6 +74,32 @@ class ReviewSession(SQLModel, table=True):
     score: Optional[float] = None  # 0..1 once finished
 
 
+class ReviewCard(SQLModel, table=True):
+    """One flashcard of the spaced-repetition deck (SM-2, see srs_service.py).
+
+    Cards are seeded from a lesson once it is completed with 100%: one per vocabulary item and
+    one per recall-worthy exercise.
+    """
+
+    __table_args__ = (UniqueConstraint("lesson_id", "source_key", name="ux_reviewcard_lesson_source"),)
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    lesson_id: int = Field(foreign_key="lesson.id", index=True)
+    card_type: str = Field(index=True)  # "vocabulary" | "grammar"
+    # What the card was made from, e.g. "vocab:mönch" or "exercise:42" - prevents duplicates.
+    source_key: str
+    front_prompt: str = Field(sa_column=Column(Text, nullable=False))
+    back_answer: str = Field(sa_column=Column(Text, nullable=False))
+    # The short answer typed in the active-recall field is compared with this (e.g. "der Mönch").
+    answer_key: str = ""
+    ease_factor: float = 2.5
+    interval_days: int = 0
+    repetitions: int = 0
+    next_review_at: datetime = Field(default_factory=utc_now, index=True)
+    last_reviewed_at: Optional[datetime] = None
+    created_at: datetime = Field(default_factory=utc_now)
+
+
 class LessonTrial(SQLModel, table=True):
     """One run through a lesson ("Versuch"). Each exercise can be answered ONCE per trial;
     to answer again you start a new trial. Every answer stays saved as an Attempt."""
@@ -73,12 +112,34 @@ class LessonTrial(SQLModel, table=True):
 class Exercise(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     lesson_id: int = Field(foreign_key="lesson.id", index=True)
-    exercise_type: str  # "gap-fill" | "translation" | "true-false" | "scrambled" (Schüttelsatz)
+    # "gap-fill" (Lückentext) | "true-false" (Wahr/Falsch) | "multiple-choice" | "scrambled" (Schüttelsatz)
+    # | "free-writing" (Freies Schreiben, graded by the Gemini tutor) | "translation" (manual uploads)
+    exercise_type: str
     question_text: str
+    # The one right answer; for "free-writing" a sample answer (Musterlösung) shown after the correction.
     correct_answer: str
+    options_json: Optional[str] = None  # "multiple-choice": JSON list of the 4 choices
+    scrambled_words_json: Optional[str] = None  # "scrambled": JSON list of the sentence's parts, shuffled
+    explanation_pt_br: Optional[str] = None  # the rule behind the answer; revealed after answering
 
     lesson: Optional[Lesson] = Relationship(back_populates="exercises")
     attempts: list["Attempt"] = Relationship(back_populates="exercise")
+
+    @property
+    def options(self) -> Optional[list[str]]:
+        return _string_list(self.options_json)
+
+    @property
+    def scrambled_words(self) -> Optional[list[str]]:
+        return _string_list(self.scrambled_words_json)
+
+
+def _string_list(raw: Optional[str]) -> Optional[list[str]]:
+    try:
+        data = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    return [str(v) for v in data] if isinstance(data, list) and data else None
 
 
 class Attempt(SQLModel, table=True):
@@ -89,6 +150,8 @@ class Attempt(SQLModel, table=True):
     timestamp: datetime = Field(default_factory=utc_now)
     # The lesson trial this answer belongs to. NULL for answers given before trials existed.
     trial_id: Optional[int] = Field(default=None, foreign_key="lessontrial.id", index=True)
+    # "free-writing" answers: the tutor's correction as JSON {corrected_text, score, feedback_pt_br}
+    feedback_json: Optional[str] = None
 
     exercise: Optional[Exercise] = Relationship(back_populates="attempts")
 
@@ -107,6 +170,10 @@ class LessonRead(SQLModel):
     reading_text: Optional[str] = None
     vocabulary_json: Optional[str] = None
     grammar_explanation_pt_br: Optional[str] = None
+    reading_sections_json: Optional[str] = None
+    grammar_diagram_mermaid: Optional[str] = None
+    wikimedia_images_json: Optional[str] = None
+    ai_illustrations_json: Optional[str] = None
 
 
 class ExerciseRead(SQLModel):
@@ -116,6 +183,8 @@ class ExerciseRead(SQLModel):
     lesson_id: int
     exercise_type: str
     question_text: str
+    options: Optional[list[str]] = None  # multiple-choice: the 4 choices
+    scrambled_words: Optional[list[str]] = None  # Schüttelsatz: the word chips, shuffled
 
 
 class LessonWithExercises(LessonRead):
@@ -143,6 +212,9 @@ class AttemptResult(SQLModel):
     is_correct: bool
     timestamp: datetime
     correct_answer: str  # revealed only after the user has answered
+    explanation_pt_br: Optional[str] = None  # the rule behind the answer (also only after answering)
+    # Freies Schreiben: the tutor's correction {corrected_text, score, feedback_pt_br}
+    correction: Optional[dict] = None
     # Auto-progression: set on the answer that completes a curriculum lesson with 100%.
     lesson_completed: bool = False
     next_lesson_id: Optional[int] = None
@@ -162,6 +234,44 @@ class CurriculumNodeRead(SQLModel):
     next_review_date: Optional[datetime]
     completed_at: Optional[datetime]
     lesson_id: Optional[int]
+
+
+class ReviewCardRead(SQLModel):
+    id: int
+    lesson_id: int
+    lesson_title: str = ""
+    card_type: str
+    front_prompt: str
+    back_answer: str
+    answer_key: str
+    ease_factor: float
+    interval_days: int
+    repetitions: int
+    next_review_at: datetime  # UTC
+    # Days until the next review for each rating: {"1": 1, "2": 2, "3": 4, "4": 7}
+    interval_preview: dict[str, int]
+
+
+class SrsStats(SQLModel):
+    due_count: int
+    total_cards: int
+    mastered_count: int  # interval >= 21 days
+    new_count: int  # never reviewed yet
+    next_due_at: Optional[datetime] = None  # the earliest upcoming review (UTC), when nothing is due
+
+
+class SrsDue(SrsStats):
+    cards: list[ReviewCardRead]
+
+
+class ReviewRequest(SQLModel):
+    rating: int  # 1 Again · 2 Hard · 3 Good · 4 Easy
+
+
+class ReviewResponse(SQLModel):
+    card: ReviewCardRead  # the reviewed card with its new schedule
+    stats: SrsStats
+    next_card: Optional[ReviewCardRead] = None  # the next due card, if any
 
 
 class TrialRead(SQLModel):
